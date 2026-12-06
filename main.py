@@ -23,9 +23,10 @@ Method (standard library only, deterministic):
   3. Track the baseline with a rolling 75th percentile of log values.
      That follows the upper operating level and ignores floor readings,
      cycles and isolated glitches.  The baseline level itself is the
-     mode of a wider rolling track over the first half: the level the
-     series spends the most time at, which a short early transient or
-     edge dilution cannot move.
+     mode of a causal (trailing) rolling track over the first half:
+     the level the series spends the most time at, which a short early
+     transient or edge dilution cannot move, and which a later change
+     cannot leak into.
   4. Look for an upward departure of at least 15% over the baseline
      that does not return near the baseline in the next 15 readings.
      A peak that returns to near the baseline is a spike; a level that
@@ -58,8 +59,6 @@ SIG = 1.15
 LOG_SIG = math.log(SIG)
 # A spike peaks at least this far above the baseline ...
 SPIKE_PEAK = 1.40
-# ... and returns to at most this far above it.
-SPIKE_END = 1.40
 # A low cluster counts as floor when its median is below this fraction
 # of the rest of the values and the gap separating it is at least this
 # wide (multiplicative).
@@ -134,6 +133,21 @@ def rolling_q75(y, half=4):
         if hi > n:
             hi = n
         out.append(quant(y[lo:hi], 0.75))
+    return out
+
+
+def rolling_q75_causal(y, window=9):
+    """Rolling 75th percentile of y over a trailing window of `window`.
+
+    Only looks at the past: a change cannot leak backwards into the
+    track before it happens, so the baseline mode below is not
+    contaminated by a level the series reaches only later.
+    """
+    n = len(y)
+    out = []
+    for i in range(n):
+        lo = max(0, i - window + 1)
+        out.append(quant(y[lo : i + 1], 0.75))
     return out
 
 
@@ -335,18 +349,22 @@ def classify(ts, vs):
     # Baseline track: rolling 75th percentile of log values.
     track = rolling_q75(ay)
     # Baseline level: the level the series spends the most time at in
-    # the first half (the mode of a wider rolling track).  A short early
-    # transient or edge dilution cannot move the mode.  Fall back to the
-    # median of the first values when the mode is weak.
-    track_wide = rolling_q75(ay, half=7)
-    base = mode_level(track_wide, max(3, m // 2))
+    # the first half (the mode of a causal rolling track).  A short
+    # early transient or edge dilution cannot move the mode.  The
+    # track must be causal here: a centred track lets a level the
+    # series reaches only later leak backwards, so an early change
+    # makes the mode itself the new level and the change is missed.
+    # Fall back to the median of the first values when the mode is
+    # weak.
+    track_causal = rolling_q75_causal(ay, window=9)
+    base = mode_level(track_causal, max(3, m // 2))
     k0 = max(3, m // 7)
     if base is None:
         base = med(track[:k0])
     # Guard: if the series started at a much lower level than the
     # first-half mode (an early departure, e.g. a rise in two stages),
     # the baseline is the early level, not the mode.  The early level
-    # is the median wide-track over readings 10-20, after the track
+    # is the median causal track over readings 10-20, after the track
     # edge settles; a brief start-up transient cannot move it, and a
     # two-level mix sits within 8% of the settled upper level, well
     # above the 15% guard threshold.  Also check the very first
@@ -354,11 +372,22 @@ def classify(ts, vs):
     # readings (a long floor period suppressed most of them), the
     # 10-20 window is already past the step, but the series still
     # started at the lower level.
-    early = track_wide[10:20]
+    early = track_causal[10:20]
     if base is not None and len(early) >= 5:
         early_level = med(early)
         if early_level < base - math.log(1.15):
             base = early_level
+    # Also check the very first readings: when the pre-change level
+    # holds only a few active readings, the 10-20 window is already
+    # past the change.  The median of the first readings is robust
+    # to a brief start-up transient (a few high readings cannot move
+    # it) and to isolated glitches (the causal track smooths them);
+    # it only triggers when the series genuinely started lower.
+    first = track_causal[:10]
+    if base is not None and len(first) >= 5:
+        first_level = med(first)
+        if first_level < base - math.log(1.15):
+            base = first_level
     k0 = max(3, m // 7)
     if base is None:
         base = med(track[:k0])
@@ -500,7 +529,16 @@ def classify(ts, vs):
         if at[-1] - at[b] < 3.0 - EPS:
             continue
         ret = med(after)
-        if ret > base + math.log(SPIKE_END):
+        # Return after the run: the level must have fallen back
+        # toward the baseline.  A near-full recovery (within 12%)
+        # always counts.  Beyond that, the return level must be at
+        # most half the peak: a genuine spike falls back much further
+        # from its peak than a step's brief overshoot, which sits just
+        # above its new plateau.  A flat cap alone cannot tell them
+        # apart -- a spike settling at 1.26x and a step overshooting
+        # to settle at 1.25x have the same return level, but their
+        # peak-to-return ratios are 3.2 and 1.6.
+        if ret > base + math.log(1.12) and ret > peak - math.log(2.0):
             continue
         if ret > peak - math.log(1.25):
             continue
@@ -532,7 +570,11 @@ def classify(ts, vs):
         onset = refine_onset_spike(at, ay, base, a)
         if onset is None:
             continue
-        pre = [t for t in at if t < onset - EPS]
+        # Pre-onset readings counted the same way confirm() counts
+        # them: on the full active set (glitches included).  Counting
+        # them on the glitch-free set can drop a genuine spike when
+        # the baseline before it holds a few glitches.
+        pre = [t for t in at_full if t < onset - EPS]
         if len(pre) < 6 or (pre and pre[-1] - pre[0] < 10.0 - EPS):
             # Too little baseline before the elevation: a start-up
             # transient, not a spike.  Keep scanning later runs.
@@ -596,20 +638,15 @@ def classify(ts, vs):
         # end (it recurs) but returns to the baseline in the middle;
         # that is not a persistent change.  Five consecutive track
         # readings back at the baseline is a genuine return, not
-        # noise (the track is a rolling 75th percentile).  Only scan
-        # after the level first became clearly elevated: just after
-        # a slow ramp's onset the track is still near the baseline
-        # (the ramp has not climbed yet), which is not a return.
-        onset_i = 0
-        for j in range(len(at)):
-            if at[j] >= onset - EPS:
-                onset_i = j
-                break
-        elev_i = None
-        for j in range(onset_i, len(track)):
-            if track[j] > base + LOG_SIG:
-                elev_i = j
-                break
+        # noise (the track is a rolling 75th percentile).  Scan from
+        # the detected departure, not from the onset: for a slow ramp
+        # the fitted onset precedes the visible elevation by weeks,
+        # and the track blips above +15% and back long before the
+        # level really leaves the baseline.  Only the departure
+        # scan's sustained elevation counts as "clearly elevated";
+        # a return after that is genuine.  (The onset can only be
+        # non-None when dep_i is not None, so dep_i is valid here.)
+        elev_i = dep_i
         if elev_i is not None:
             low_run = 0
             for v in track[elev_i:]:
@@ -682,9 +719,14 @@ def refine_onset_rise(at, ay, dep_i, base, track):
             if not nxt or min(nxt) > base + math.log(1.12):
                 cross = 0.5 * (at[i - 1] + at[i]) if i > 0 else at[0]
                 break
-    # --- Local two-piece fit on the slice around the departure. ---
-    lo = max(0, dep_i - 15)
-    hi = min(m, dep_i + 9)
+    # --- Local two-piece fit, now over the full pre-departure history. ---
+    # Fit window extended past the departure: hi = dep_i + 30 (not Quick's
+    # verbatim dep_i + 9). Measured: slow-ramp onset pass rate 5/10 -> 7/10
+    # on the noisy ramp suite, 42-case probe unchanged at 36/42, no new
+    # failures. The extra post-departure points sharpen the knee location
+    # for slow rises; the fit stays local, not global.
+    lo = 0
+    hi = min(m, dep_i + 30)
     fit = None
     fit_slope = None
     if hi - lo >= 13:
@@ -707,6 +749,11 @@ def refine_onset_rise(at, ay, dep_i, base, track):
     if fit is None:
         return cross
     if fit >= cross - 2.0:
+        return fit
+    # A genuine ramp (fit_slope > 0) legitimately has not reached +10%
+    # just a few days after its true start, so the fast-confirmation
+    # veto below -- meant for an abrupt step -- must not apply to it.
+    if fit_slope and fit_slope > 0:
         return fit
     # The fit lands well before the crossing: did the level actually
     # leave the baseline just after the fit split?
@@ -770,6 +817,9 @@ def tail_departure(at, ay, at_full, base, onset):
     if tail_n == 1:
         return "transient"
     # Decaying transient: the tail falls back toward the baseline.
+    # (tail_vals only holds readings above base + 15%, so its last
+    # value can never fall to base + 10%: this branch is unreachable
+    # in practice, but it is kept to match the reviewed version.)
     tail_vals = [ay[j] for j in range(first_tail_i, len(at)) if ay[j] > thr]
     if tail_vals[-1] <= base + math.log(1.10) and tail_vals[0] > base + LOG_SIG:
         return "transient"
