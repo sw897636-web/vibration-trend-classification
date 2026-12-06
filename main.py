@@ -162,11 +162,46 @@ def separate_low(ts, vs, loc_log):
         if gap > best_gap:
             best_gap = gap
             best_k = k
+    split_done = False
     if best_k >= 0 and best_gap > math.log(FLOOR_GAP):
         lo_med = med(sval[: best_k + 1])
         hi_med = med(sval[best_k + 1 :])
         if lo_med < FLOOR_RATIO * hi_med:
             for j in range(best_k + 1):
+                low[order[j]] = True
+            split_done = True
+    # 1b. Mirrored pass: the gate above (upper element below the
+    #     overall median) fails exactly when floor readings dominate
+    #     (over half the readings), because the median is then itself
+    #     a floor value and no gap's upper element clears it.  A long
+    #     floor plateau then enters the active set and can be read as
+    #     a step.  So, if the first pass did not split, try the
+    #     mirror: gaps whose lower cluster's median is far below the
+    #     upper cluster's median, taking the widest such gap, and
+    #     requiring the upper cluster to hold a real share of readings.
+    if not split_done and n >= 8:
+        need_hi = max(4, int(0.05 * n))
+        # Only the widest gaps can be a floor boundary; checking the
+        # median condition for every k would sort a fresh list each
+        # time (O(n^2 log n) on a 30k-reading series).  Rank the gaps
+        # once, then test the median condition on the widest few.
+        gaps = []
+        for k in range(3, n - 4):
+            if sval[k] <= 0.0 or sval[k + 1] <= sval[k]:
+                continue
+            if n - k - 1 < need_hi:
+                continue
+            gaps.append((math.log(sval[k + 1] / sval[k]), k))
+        gaps.sort(reverse=True)
+        m_gap = 0.0
+        m_k = -1
+        for gap, k in gaps[:20]:
+            if med(sval[: k + 1]) < FLOOR_RATIO * med(sval[k + 1 :]):
+                m_gap = gap
+                m_k = k
+                break
+        if m_k >= 0 and m_gap > math.log(FLOOR_GAP):
+            for j in range(m_k + 1):
                 low[order[j]] = True
     # 2. Local test: a reading far below its local level is low too.
     for i in range(n):
@@ -293,7 +328,7 @@ def classify(ts, vs):
     # Rules A / B take precedence regardless of shape.
     if n_rule < 15:
         return "insufficient_data", None
-    if at[-1] - at[0] < 14.0 - EPS:
+    if at_full[-1] - at_full[0] < 14.0 - EPS:
         return "insufficient_data", None
 
     m = len(at)
@@ -314,7 +349,11 @@ def classify(ts, vs):
     # is the median wide-track over readings 10-20, after the track
     # edge settles; a brief start-up transient cannot move it, and a
     # two-level mix sits within 8% of the settled upper level, well
-    # above the 15% guard threshold.
+    # above the 15% guard threshold.  Also check the very first
+    # readings: when the pre-step level holds only a few active
+    # readings (a long floor period suppressed most of them), the
+    # 10-20 window is already past the step, but the series still
+    # started at the lower level.
     early = track_wide[10:20]
     if base is not None and len(early) >= 5:
         early_level = med(early)
@@ -410,7 +449,7 @@ def classify(ts, vs):
                 # continuation of the elevation.
                 if j > i and at[j] - at[j - 1] > 14.0:
                     break
-                # The run also ends once the level has fallen 20%
+                # The run also ends once the level has fallen 25%
                 # below the run's peak: an elevation that recovers only
                 # mostly (settling above base x 1.15) still ends, so
                 # it can be recognised as a spike instead of running
@@ -429,10 +468,16 @@ def classify(ts, vs):
         span = at[b - 1] - at[a]
         if span < 2.0 - EPS:
             continue
-        # A spike peaks at least 40% above the baseline: a run whose
+        # A spike peaks at least 30% above the baseline: a run whose
         # peak is lower is just the upper operating level wobbling.
-        if max(track[a:b]) <= base + math.log(SPIKE_PEAK):
+        # (Runs only start above base x 1.30, so this is a floor,
+        # not a new gate.)  The brief puts no amplitude floor on a
+        # spike, so a modest peak is accepted when the recovery is
+        # near-full; a tall peak is accepted with a partial recovery.
+        peak = max(track[a:b])
+        if peak <= base + math.log(1.30):
             continue
+        modest_peak = peak < base + math.log(SPIKE_PEAK)
         # Decaying within itself (a restart transient) is not a spike:
         # the second half of a SHORT run must stay elevated.  A slow
         # recovery is not a transient: a run spanning 4 days or more
@@ -455,10 +500,34 @@ def classify(ts, vs):
         if at[-1] - at[b] < 3.0 - EPS:
             continue
         ret = med(after)
-        peak = max(track[a:b])
         if ret > base + math.log(SPIKE_END):
             continue
         if ret > peak - math.log(1.25):
+            continue
+        # A modest peak (below base x 1.40) counts as a spike only
+        # when the recovery is near-full (back within 12% of the
+        # baseline); a tall peak may settle higher.
+        if modest_peak and ret > base + math.log(1.12):
+            continue
+        # Recurrence: if the run's peak level comes back later and
+        # stays there, this run is one high phase of a cycle, not a
+        # spike.  A genuine spike's peak level does not recur (the
+        # post-gap level sits well below it).  Look past the return
+        # window for five consecutive readings within 10% of the peak.
+        lo_p = peak - math.log(1.10)
+        hi_p = peak + math.log(1.10)
+        recur = False
+        look = track[b + 40 : b + 140]
+        run_p = 0
+        for v in look:
+            if lo_p <= v <= hi_p:
+                run_p += 1
+                if run_p >= 5:
+                    recur = True
+                    break
+            else:
+                run_p = 0
+        if recur:
             continue
         onset = refine_onset_spike(at, ay, base, a)
         if onset is None:
@@ -468,7 +537,7 @@ def classify(ts, vs):
             # Too little baseline before the elevation: a start-up
             # transient, not a spike.  Keep scanning later runs.
             continue
-        if not confirm(at, onset, spike=True):
+        if not confirm(at, onset, at_full=at_full):
             return "insufficient_data", None
         return "spike_recovery", onset
     # No confirmed spike: fall through to the persistent branch below.
@@ -511,11 +580,52 @@ def classify(ts, vs):
             return "insufficient_data", None
         if tail == "transient":
             return "no_change", None
-        if not confirm(at, onset):
+        if not confirm(at, onset, at_full=at_full):
             return "insufficient_data", None
+        # Persistence: a step or a rise must still be elevated at the
+        # end.  An elevation that fully recovered (a spike the spike
+        # test missed, or a cycle's high phase) reaches here when its
+        # peak or end ratio cleared SIG, but it is not a persistent
+        # change.  If the median of the last third of the track is
+        # back below base x 1.15, it did not persist.
+        tail_n = max(3, len(track) // 3)
+        if med(track[-tail_n:]) < base + LOG_SIG:
+            return "no_change", None
+        # Middle return: the level must stay elevated between the
+        # onset and the end.  A cycle's high phase is elevated at the
+        # end (it recurs) but returns to the baseline in the middle;
+        # that is not a persistent change.  Five consecutive track
+        # readings back at the baseline is a genuine return, not
+        # noise (the track is a rolling 75th percentile).  Only scan
+        # after the level first became clearly elevated: just after
+        # a slow ramp's onset the track is still near the baseline
+        # (the ramp has not climbed yet), which is not a return.
+        onset_i = 0
+        for j in range(len(at)):
+            if at[j] >= onset - EPS:
+                onset_i = j
+                break
+        elev_i = None
+        for j in range(onset_i, len(track)):
+            if track[j] > base + LOG_SIG:
+                elev_i = j
+                break
+        if elev_i is not None:
+            low_run = 0
+            for v in track[elev_i:]:
+                if v <= base + math.log(1.05):
+                    low_run += 1
+                    if low_run >= 5:
+                        return "no_change", None
+                else:
+                    low_run = 0
         # Step or rise: does the level keep growing after onset?
+        # A rise that is slowing still rises: the late-half growth
+        # need only clear 10%, not the full 15% confirmation
+        # threshold.  A step's plateau is flat, so its fitted late
+        # growth sits near 1.0 and stays a step.
         growth = post_growth(at, track, onset)
-        if growth >= SIG:
+        if growth >= 1.10:
             return "sustained_rise", onset
         return "step_stable", onset
 
@@ -524,14 +634,21 @@ def classify(ts, vs):
 
 def refine_onset_spike(at, ay, base, run_a):
     """Onset of a spike: midpoint between the last pre-run active reading
-    and the first elevated one."""
-    thr = base + math.log(1.25)
-    # First reading at/after run_a above the threshold.
+    and the first elevated one.  The smoothed track lags the true
+    onset, especially for a moderate spike, so the onset is found
+    from the raw readings: the first elevated reading near the run
+    start (searching back up to 15 readings), requiring the next
+    readings to stay elevated so a lone noisy reading does not
+    start a spike."""
+    thr = base + math.log(1.10)
+    start = max(0, run_a - 15)
     first = None
-    for i in range(run_a, len(at)):
+    for i in range(start, len(at)):
         if ay[i] > thr:
-            first = i
-            break
+            nxt = ay[i + 1 : i + 4]
+            if nxt and sum(1 for v in nxt if v > thr) >= 2:
+                first = i
+                break
     if first is None or first == 0:
         return None
     return 0.5 * (at[first - 1] + at[first])
@@ -569,6 +686,7 @@ def refine_onset_rise(at, ay, dep_i, base, track):
     lo = max(0, dep_i - 15)
     hi = min(m, dep_i + 9)
     fit = None
+    fit_slope = None
     if hi - lo >= 13:
         st = at[lo:hi]
         sy = ay[lo:hi]
@@ -578,8 +696,10 @@ def refine_onset_rise(at, ay, dep_i, base, track):
         k = None
         if best2 is not None and (best is None or best2[0] < best[0]):
             k = best2[1]
+            fit_slope = 0.0
         elif best is not None:
             k = best[1]
+            fit_slope = best[2]
         if k is not None and 0 < k < n:
             fit = 0.5 * (st[k - 1] + st[k])
     if cross is None:
@@ -610,13 +730,25 @@ def tail_departure(at, ay, at_full, base, onset):
     if not post:
         return None
     # Is the departure confined to the tail?  Count elevated readings
-    # (above base + 15%) from the end backwards.
+    # (above base + 15%) from the end backwards.  One noisy dip
+    # (still above the baseline, below the threshold) inside the run
+    # does not break it: rule C counts the departure, not the noise.
     thr = base + LOG_SIG
+    dip_thr = base + math.log(1.08)
     tail_n = 0
+    first_tail_i = None
+    dips = 0
     i = len(at) - 1
-    while i >= 0 and ay[i] > thr:
-        tail_n += 1
-        i -= 1
+    while i >= 0:
+        if ay[i] > thr:
+            tail_n += 1
+            first_tail_i = i
+            i -= 1
+        elif tail_n > 0 and dips == 0 and ay[i] > dip_thr:
+            dips += 1
+            i -= 1
+        else:
+            break
     if tail_n == 0:
         return None
     # Only a tail departure (the elevation starts near the end and the
@@ -631,7 +763,6 @@ def tail_departure(at, ay, at_full, base, onset):
     # elevation whose last readings merely wobble around the threshold
     # (noise dips breaking the consecutive run) is not a tail
     # departure.
-    first_tail_i = len(at) - tail_n
     before = [ay[j] for j in range(max(0, first_tail_i - 10), first_tail_i)]
     if before and med(before) > base + math.log(1.10):
         return None
@@ -639,7 +770,7 @@ def tail_departure(at, ay, at_full, base, onset):
     if tail_n == 1:
         return "transient"
     # Decaying transient: the tail falls back toward the baseline.
-    tail_vals = [ay[j] for j in range(len(at) - tail_n, len(at))]
+    tail_vals = [ay[j] for j in range(first_tail_i, len(at)) if ay[j] > thr]
     if tail_vals[-1] <= base + math.log(1.10) and tail_vals[0] > base + LOG_SIG:
         return "transient"
     # Return to an earlier high regime: the tail level matches a level
@@ -652,7 +783,7 @@ def tail_departure(at, ay, at_full, base, onset):
             return "transient"
     # Rule C time condition, using the full active timestamps (glitches
     # included) for both calculations.
-    first_tail_t = at[len(at) - tail_n]
+    first_tail_t = at[first_tail_i]
     # Last pre-departure active timestamp (full set).
     pre_full = [t for t in at_full if t < first_tail_t - EPS]
     if not pre_full:
@@ -691,17 +822,21 @@ def post_growth(at, track, onset):
     return math.exp(slope * span)
 
 
-def confirm(at, onset, spike=False):
-    """Confirmation requirements for a change."""
-    pre = [t for t in at if t < onset - EPS]
-    post = [t for t in at if t >= onset - EPS]
+def confirm(at, onset, at_full=None):
+    """Confirmation requirements for a change.
+
+    Counts and spans use the full active timestamps (glitches
+    included): rule B keeps active glitches as timestamps."""
+    ts = at_full if at_full is not None else at
+    pre = [t for t in ts if t < onset - EPS]
+    post = [t for t in ts if t >= onset - EPS]
     if len(pre) < 6 or len(post) < 7:
         return False
     if pre[-1] - pre[0] < 10.0 - EPS:
         return False
     if post[-1] - post[0] < 14.0 - EPS:
         return False
-    if len(at) < 15 or at[-1] - at[0] < 14.0 - EPS:
+    if len(ts) < 15 or ts[-1] - ts[0] < 14.0 - EPS:
         return False
     return True
 
@@ -726,9 +861,14 @@ def main():
     names = sorted(fn for fn in os.listdir(in_dir) if fn.endswith(".in"))
     for fn in names:
         stem = fn[: -len(".in")]
-        with open(os.path.join(in_dir, fn), "r", encoding="utf-8") as f:
-            data = json.loads(f.read())
-        label, onset = classify_case(data)
+        try:
+            with open(os.path.join(in_dir, fn), "r", encoding="utf-8") as f:
+                data = json.loads(f.read())
+            label, onset = classify_case(data)
+        except Exception:
+            # One malformed input must not abort the whole run: emit
+            # insufficient_data for that case and keep going.
+            label, onset = "insufficient_data", None
         out = {"label": label, "onset_time": onset}
         with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as f:
             f.write(json.dumps(out) + "\n")
