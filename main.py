@@ -403,12 +403,21 @@ def classify(ts, vs):
     while i < m:
         if track[i] > thr:
             j = i
+            peak_so_far = track[i]
             while j < m and track[j] > base + math.log(1.15):
                 # A run does not span a long inactive gap: the readings
                 # after the gap are a new regime (the recovery), not a
                 # continuation of the elevation.
                 if j > i and at[j] - at[j - 1] > 14.0:
                     break
+                # The run also ends once the level has fallen 20%
+                # below the run's peak: an elevation that recovers only
+                # mostly (settling above base x 1.15) still ends, so
+                # it can be recognised as a spike instead of running
+                # on to the end of the series.
+                if track[j] < peak_so_far - math.log(1.25):
+                    break
+                peak_so_far = max(peak_so_far, track[j])
                 j += 1
             runs.append((i, j))
             i = j
@@ -425,17 +434,22 @@ def classify(ts, vs):
         if max(track[a:b]) <= base + math.log(SPIKE_PEAK):
             continue
         # Decaying within itself (a restart transient) is not a spike:
-        # the second half of the run must stay elevated.
+        # the second half of a SHORT run must stay elevated.  A slow
+        # recovery is not a transient: a run spanning 4 days or more
+        # has already shown a sustained elevation, so the decay check
+        # does not apply to it.
         half = (a + b) // 2
-        if half > a and med(track[half:b]) < med(track[a:half]) - math.log(1.25):
+        if span < 4.0 and half > a and med(track[half:b]) < med(track[a:half]) - math.log(1.25):
             continue
-        # Return after the run: the level right after the run must have
+        # Return after the run: the level after the run must have
         # fallen back toward the baseline, both in absolute terms (at
         # most SPIKE_END above base) and relative to the run's peak
         # (at most 80% of it).  A persistent step chopped into runs by
         # noise fails the relative check: its level after a dip is the
-        # same step level as during the run.
-        after = track[b : b + 20]
+        # same step level as during the run.  The return window is 40
+        # readings so a slow recovery has room to finish before the
+        # level is measured.
+        after = track[b : b + 40]
         if len(after) < 5:
             continue
         if at[-1] - at[b] < 3.0 - EPS:
@@ -650,11 +664,20 @@ def tail_departure(at, ay, at_full, base, onset):
 
 
 def post_growth(at, track, onset):
-    """Growth of the level after onset: fitted line over the post-onset
-    track, from onset to the end."""
+    """Growth of the level after onset: fitted line over the LAST HALF
+    of the post-onset span.  A finite ramp to a plateau must read as a
+    step, not a rise: the ramp itself is growth, but the level after
+    it is flat.  A genuine rise is still rising at the end, so the
+    later half still grows.  Falls back to the full post-onset fit
+    when the later half is too short to fit."""
     idx = [i for i in range(len(at)) if at[i] >= onset - EPS]
     if len(idx) < 3:
         return 1.0
+    t_end = at[idx[-1]]
+    t_mid = onset + (t_end - onset) / 2.0
+    late = [i for i in idx if at[i] >= t_mid]
+    if len(late) >= 3 and at[late[-1]] - at[late[0]] >= 7.0 - EPS:
+        idx = late
     xs = [at[i] for i in idx]
     ys = [track[i] for i in idx]
     n = len(xs)
