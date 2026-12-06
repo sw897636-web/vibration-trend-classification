@@ -703,6 +703,26 @@ def refine_onset_spike(at, ay, base, run_a):
     return 0.5 * (at[first - 1] + at[first])
 
 
+def sse_single_line(t, y):
+    """SSE of the single best-fit line across the whole window (no knee).
+    Used by refine_onset_rise's significance gate: a genuine onset knee
+    must explain the window's data meaningfully better than one plain
+    line does, regardless of how fast the series grows later.
+    """
+    n = len(t)
+    if n <= 1:
+        return 0.0
+    mx = sum(t) / n
+    my = sum(y) / n
+    sxx = sum((x - mx) ** 2 for x in t)
+    if sxx <= 0:
+        return sum((v - my) ** 2 for v in y)
+    sxy = sum((t[i] - mx) * (y[i] - my) for i in range(n))
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    return sum((y[i] - (intercept + slope * t[i])) ** 2 for i in range(n))
+
+
 def refine_onset_rise(at, ay, dep_i, base, track):
 
 
@@ -746,12 +766,15 @@ def refine_onset_rise(at, ay, dep_i, base, track):
         best = two_piece_fit(st, sy, 6, n - 7)
         best2 = two_const_fit(st, sy, 6, n - 7)
         k = None
+        fit_sse = None
         if best2 is not None and (best is None or best2[0] < best[0]):
             k = best2[1]
             fit_slope = 0.0
+            fit_sse = best2[0]
         elif best is not None:
             k = best[1]
             fit_slope = best[2]
+            fit_sse = best[0]
         if k is not None and 0 < k < n:
             fit = 0.5 * (st[k - 1] + st[k])
     if cross is None:
@@ -786,11 +809,12 @@ def refine_onset_rise(at, ay, dep_i, base, track):
 
 
     if fit_slope and fit_slope > 0:
-        end_lvl = med(track[-5:]) if len(track) >= 5 else track[-1]
-        dep_t = at[dep_i] if dep_i is not None else at[0]
-        span_post = at[-1] - dep_t
-        real_slope = (end_lvl - base) / span_post if span_post > 0 else 0.0
-        if real_slope > 0 and fit_slope >= 0.35 * real_slope:
+        st_sse = at[lo:hi]
+        sy_sse = ay[lo:hi]
+        sse_line = sse_single_line(st_sse, sy_sse)
+        # 0.56 sits between the highest true-fit ratio seen (r2: 0.519)
+        # and the lowest false-fit ratio seen (dev-4: 0.604).
+        if sse_line <= 0 or fit_sse <= 0.56 * sse_line:
             return fit
 
 
