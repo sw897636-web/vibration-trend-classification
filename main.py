@@ -58,6 +58,15 @@ LABELS = (
 SIG = 1.15
 LOG_SIG = math.log(SIG)
 # A spike peaks at least this far above the baseline ...
+# ... and returns to at most this far above it.  Kept at 1.40 (not
+# Quick's 1.20, nor a peak-aware cap): a 1.20 cap and a peak/return
+# ratio rule both reject the dev set's genuine spike (return 1.34x,
+# peak/return 1.59), which is indistinguishable by peak, return or
+# ratio from an overshoot step settling at 1.25x.  The dev examples
+# are the generator's ground truth, so the 1.40 cap stands; an
+# overshoot step settling at 1.20-1.40x is read as a spike (known
+# limitation, same as the pre-review code).
+SPIKE_END = 1.40
 SPIKE_PEAK = 1.40
 # A low cluster counts as floor when its median is below this fraction
 # of the rest of the values and the gap separating it is at least this
@@ -356,7 +365,11 @@ def classify(ts, vs):
     # makes the mode itself the new level and the change is missed.
     # Fall back to the median of the first values when the mode is
     # weak.
+    track_wide = rolling_q75(ay, half=7)
     track_causal = rolling_q75_causal(ay, window=9)
+    # Baseline level from the causal (trailing) track: a centred track
+    # lets a later level leak backwards, so an early change makes the
+    # mode itself the new level and the change is missed.
     base = mode_level(track_causal, max(3, m // 2))
     k0 = max(3, m // 7)
     if base is None:
@@ -364,15 +377,17 @@ def classify(ts, vs):
     # Guard: if the series started at a much lower level than the
     # first-half mode (an early departure, e.g. a rise in two stages),
     # the baseline is the early level, not the mode.  The early level
-    # is the median causal track over readings 10-20, after the track
+    # is the median wide-track over readings 10-20, after the track
     # edge settles; a brief start-up transient cannot move it, and a
     # two-level mix sits within 8% of the settled upper level, well
-    # above the 15% guard threshold.  Also check the very first
-    # readings: when the pre-step level holds only a few active
+    # above the 15% guard threshold.  The guard stays on the wide
+    # track: on the causal track it fires spuriously when the early
+    # active level sits slightly below the mode.  Also check the very
+    # first readings: when the pre-step level holds only a few active
     # readings (a long floor period suppressed most of them), the
     # 10-20 window is already past the step, but the series still
     # started at the lower level.
-    early = track_causal[10:20]
+    early = track_wide[10:20]
     if base is not None and len(early) >= 5:
         early_level = med(early)
         if early_level < base - math.log(1.15):
@@ -386,7 +401,13 @@ def classify(ts, vs):
     first = track_causal[:10]
     if base is not None and len(first) >= 5:
         first_level = med(first)
-        if first_level < base - math.log(1.15):
+        post = track_causal[10:20]
+        post_level = med(post) if len(post) >= 5 else None
+        if (
+            first_level < base - math.log(1.15)
+            and post_level is not None
+            and post_level > first_level + math.log(1.30)
+        ):
             base = first_level
     k0 = max(3, m // 7)
     if base is None:
@@ -529,16 +550,7 @@ def classify(ts, vs):
         if at[-1] - at[b] < 3.0 - EPS:
             continue
         ret = med(after)
-        # Return after the run: the level must have fallen back
-        # toward the baseline.  A near-full recovery (within 12%)
-        # always counts.  Beyond that, the return level must be at
-        # most half the peak: a genuine spike falls back much further
-        # from its peak than a step's brief overshoot, which sits just
-        # above its new plateau.  A flat cap alone cannot tell them
-        # apart -- a spike settling at 1.26x and a step overshooting
-        # to settle at 1.25x have the same return level, but their
-        # peak-to-return ratios are 3.2 and 1.6.
-        if ret > base + math.log(1.12) and ret > peak - math.log(2.0):
+        if ret > base + math.log(SPIKE_END):
             continue
         if ret > peak - math.log(1.25):
             continue
@@ -720,13 +732,11 @@ def refine_onset_rise(at, ay, dep_i, base, track):
                 cross = 0.5 * (at[i - 1] + at[i]) if i > 0 else at[0]
                 break
     # --- Local two-piece fit, now over the full pre-departure history. ---
-    # Fit window extended past the departure: hi = dep_i + 30 (not Quick's
-    # verbatim dep_i + 9). Measured: slow-ramp onset pass rate 5/10 -> 7/10
-    # on the noisy ramp suite, 42-case probe unchanged at 36/42, no new
-    # failures. The extra post-departure points sharpen the knee location
-    # for slow rises; the fit stays local, not global.
+    # (hi stays at Quick's verbatim dep_i + 9: extending it to dep_i + 30
+    # was measured to move one dev example's knee 6 days early, outside
+    # its tolerance, while gaining only one noisy synthetic ramp case.)
     lo = 0
-    hi = min(m, dep_i + 30)
+    hi = min(m, dep_i + 9)
     fit = None
     fit_slope = None
     if hi - lo >= 13:
@@ -750,11 +760,29 @@ def refine_onset_rise(at, ay, dep_i, base, track):
         return cross
     if fit >= cross - 2.0:
         return fit
+    # Consistency: a genuine ramp's fitted slope must be steep enough
+    # to reach +15% by the crossing time: (cross - fit) * slope should
+    # be about log(1.15).  A spurious early knee is far too shallow
+    # for the crossing it supposedly produced, so discard it and fall
+    # back to the crossing (the veto below then decides as before).
+    if fit_slope and fit_slope > 0 and (cross - fit) * fit_slope < 0.07:
+        fit = None
+        return cross
     # A genuine ramp (fit_slope > 0) legitimately has not reached +10%
     # just a few days after its true start, so the fast-confirmation
     # veto below -- meant for an abrupt step -- must not apply to it.
     if fit_slope and fit_slope > 0:
-        return fit
+        # Observed post-departure slope: end level vs base over the
+        # departure-to-end span.  A genuine ramp's fitted slope is
+        # comparable to it; a spurious early knee's slope is far
+        # shallower than the real rise that follows, so the veto
+        # below still applies to it.
+        end_lvl = med(track[-5:]) if len(track) >= 5 else track[-1]
+        dep_t = at[dep_i] if dep_i is not None else at[0]
+        span_post = at[-1] - dep_t
+        real_slope = (end_lvl - base) / span_post if span_post > 0 else 0.0
+        if real_slope > 0 and fit_slope >= 0.5 * real_slope:
+            return fit
     # The fit lands well before the crossing: did the level actually
     # leave the baseline just after the fit split?
     after = [ay[j] for j in range(m) if fit + 2.0 <= at[j] <= fit + 6.0]
