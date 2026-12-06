@@ -770,18 +770,27 @@ def refine_onset_rise(at, ay, dep_i, base, track):
         return cross
     # A genuine ramp (fit_slope > 0) legitimately has not reached +10%
     # just a few days after its true start, so the fast-confirmation
-    # veto below -- meant for an abrupt step -- must not apply to it.
+    # veto below -- meant for an abrupt step -- must not apply to it
+    # when the fitted slope is comparable to the real rise that
+    # follows.  Gate (b): the fitted slope must be at least 0.35x the
+    # measured post-departure slope (end level vs base over the
+    # departure-to-end span).  A spurious early knee's slope is far
+    # shallower than the real rise that follows (dev-1 0.28x, dev-4
+    # 0.22x), so it falls through to the veto below, which rejects it.
+    # The 0.5x threshold of the previous round was too strict: for a
+    # long or two-stage rise the late average slope exceeds the correct
+    # early local slope (genuine long ramps measure 0.38x-0.56x, the
+    # lowest a two-stage 120-day ramp at 0.38x), so 0.5x discarded
+    # correct early fits and fell back to the late crossing.  0.35x
+    # separates the two groups on every measured case (false <= 0.28x,
+    # genuine >= 0.38x); deleting gate (b) outright was measured to
+    # regress the dev examples to 6/8 (dev-1, dev-4), so it stays.
     if fit_slope and fit_slope > 0:
-        # Observed post-departure slope: end level vs base over the
-        # departure-to-end span.  A genuine ramp's fitted slope is
-        # comparable to it; a spurious early knee's slope is far
-        # shallower than the real rise that follows, so the veto
-        # below still applies to it.
         end_lvl = med(track[-5:]) if len(track) >= 5 else track[-1]
         dep_t = at[dep_i] if dep_i is not None else at[0]
         span_post = at[-1] - dep_t
         real_slope = (end_lvl - base) / span_post if span_post > 0 else 0.0
-        if real_slope > 0 and fit_slope >= 0.5 * real_slope:
+        if real_slope > 0 and fit_slope >= 0.35 * real_slope:
             return fit
     # The fit lands well before the crossing: did the level actually
     # leave the baseline just after the fit split?
